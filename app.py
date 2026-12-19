@@ -14,19 +14,40 @@ getUpdates call (the tablet patch handles that), so every other update reaches h
 Safe by design: a group the tablet has not told the relay about gets NO relay DM (the tablet's normal sender handles it); a failed relay
 DM is marked so the tablet retries it itself; the webhook is only (re)set while the tablet is polling.
 Env: BOT_TOKEN (Myra's token) is required. PUBLIC_URL is read from Render's RENDER_EXTERNAL_URL automatically.
+
+SPEED (v2): uvloop + orjson when installed (less CPU per update: a free Render instance has only 0.1 CPU), DM starts at once, several warm connections to Telegram so a burst of requests never pays a new TLS handshake, pre-encoded request bodies.
+RELAY_MODE=hook (default) Telegram pushes updates to /hook/...   RELAY_MODE=poll  the relay long-polls Telegram itself, only while the tablet
+is polling the relay (no Render web proxy on the way in). Switch with the env var in Render, no code change; /relayStatus shows the numbers.
 """
 import asyncio
+import collections
 import hashlib
 import hmac
 import html
 import json
 import logging
 import os
+import sys
 import time
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
+try:                                              # optional speed-ups: the relay works without them
+    import uvloop
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+except Exception:
+    pass
+try:
+    import orjson
+    _loads, _dumps = orjson.loads, orjson.dumps
+except Exception:
+    _loads = json.loads
+    _dumps = lambda o: json.dumps(o, separators=(",", ":")).encode()
+
 log = logging.getLogger("relay")
+MODE = (os.getenv("RELAY_MODE") or "hook").strip().lower()
+WARM = max(1, int(os.getenv("RELAY_WARM") or 4))        # connections kept ready for a burst of join requests
+JSON_H = {"Content-Type": "application/json"}
 TOKEN = (os.environ.get("BOT_TOKEN") or "").strip()
 TG = (os.getenv("TG_API_BASE") or "https://api.telegram.org").rstrip("/")
 PUBLIC = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
@@ -48,6 +69,10 @@ class State:
         self.recent = {}
         self.stats = {"hooks": 0, "dm_sent": 0, "dm_other": 0, "polls": 0, "last_dm_ms": 0.0, "hook_error": ""}
         self.session = None
+        self.kick = None                              # set when the tablet starts polling: the keeper acts at once
+        self.dm_ms = collections.deque(maxlen=100)    # arrival -> DM answered, relay's own clock
+        self.rtt_ms = collections.deque(maxlen=60)    # relay -> Telegram round trip on a warm connection
+        self.lag_ms = collections.deque(maxlen=120)   # how late the event loop wakes up (CPU starvation shows here)
 
 
 S = State()
@@ -57,10 +82,18 @@ def _first_name(user) -> str:
     return html.escape(((user or {}).get("first_name") or "friend").strip()[:40] or "friend")
 
 
+_TG_URL = f"{TG}/bot{TOKEN}/"
+_TIMEOUTS: dict = {}
+
+
 async def tg_call(method: str, payload: dict, timeout: float = 10.0):
-    async with S.session.post(f"{TG}/bot{TOKEN}/{method}", json=payload, timeout=ClientTimeout(total=timeout)) as r:
+    to = _TIMEOUTS.get(timeout)
+    if to is None:
+        to = _TIMEOUTS[timeout] = ClientTimeout(total=timeout)
+    async with S.session.post(_TG_URL + method, data=_dumps(payload), headers=JSON_H, timeout=to) as r:
+        raw = await r.read()
         try:
-            data = await r.json(content_type=None)
+            data = _loads(raw)
         except Exception:
             data = {}
         return r.status, data
@@ -143,17 +176,18 @@ async def _push(update: dict) -> None:
         S.cond.notify_all()
 
 
-async def process(update: dict) -> None:
+async def process(update: dict, t0: float = None) -> None:
     try:
         req = update.get("chat_join_request")
         if req:
-            t0 = time.monotonic()
+            t0 = t0 or time.monotonic()
             result = await maybe_dm(req)
             req["relay_dm"] = result
             req["relay_dm_at"] = time.time()          # when the DM call finished: the tablet reports THIS, not when it fetched the update
             if result == "sent":
                 S.stats["dm_sent"] += 1
                 S.stats["last_dm_ms"] = round((time.monotonic() - t0) * 1000, 1)
+                S.dm_ms.append(S.stats["last_dm_ms"])
             else:
                 S.stats["dm_other"] += 1
             log.info("join request %s/%s -> relay DM: %s (%.0f ms)", (req.get("chat") or {}).get("id"),
@@ -164,15 +198,16 @@ async def process(update: dict) -> None:
 
 
 async def on_hook(request: web.Request) -> web.Response:
+    t_in = time.monotonic()
     if not hmac.compare_digest(request.match_info["secret"], SECRET) or \
             not hmac.compare_digest(request.headers.get("X-Telegram-Bot-Api-Secret-Token", ""), SECRET):
         return web.Response(status=403)
     try:
-        update = await request.json()
+        update = _loads(await request.read())
     except Exception:
         return web.Response(status=400)
     S.stats["hooks"] += 1
-    asyncio.ensure_future(process(update))           # answer Telegram at once; the DM runs in parallel
+    asyncio.ensure_future(process(update, t_in))     # answer Telegram at once; the DM runs in parallel
     return web.Response(text="ok")
 
 
@@ -202,14 +237,28 @@ async def on_method(request: web.Request) -> web.Response:
         S.cfg_at = time.time()
         return web.json_response({"ok": True, "result": {"groups": len(S.cfg["allow"])}})
     if method == "relayStatus":
-        return web.json_response({"ok": True, "result": {**S.stats, "queued": len(S.queue), "cfg_groups": len(S.cfg["allow"]),
+        return web.json_response({"ok": True, "result": {**S.stats, **_timing(), "mode": MODE, "queued": len(S.queue), "cfg_groups": len(S.cfg["allow"]),
                                                           "cfg_age": round(time.time() - S.cfg_at, 1) if S.cfg_at else None,
                                                           "poll_age": round(time.time() - S.last_poll, 1) if S.last_poll else None}})
     return web.json_response({"ok": False, "error_code": 404, "description": "Not Found"}, status=404)
 
 
+def _pct(xs, p):
+    xs = sorted(xs)
+    return round(xs[min(len(xs) - 1, int(len(xs) * p))], 1) if xs else None
+
+
+def _timing() -> dict:
+    """dm_ms = join request arrived here -> Telegram answered the DM.  rtt = one round trip to Telegram.  lag = event-loop delay."""
+    return {"dm_ms_p50": _pct(S.dm_ms, 0.5), "dm_ms_p95": _pct(S.dm_ms, 0.95), "dm_ms_n": len(S.dm_ms),
+            "tg_rtt_ms_last": round(S.rtt_ms[-1], 1) if S.rtt_ms else None, "tg_rtt_ms_min": round(min(S.rtt_ms), 1) if S.rtt_ms else None,
+            "lag_ms_p95": _pct(S.lag_ms, 0.95), "lag_ms_max": round(max(S.lag_ms), 1) if S.lag_ms else None}
+
+
 async def get_updates(request: web.Request) -> web.Response:
     p = await _body(request)
+    if time.time() - S.last_poll > 150 and S.kick is not None:
+        S.kick.set()                                  # first poll after a silence: set up the webhook / start polling now
     S.last_poll = time.time()
     S.stats["polls"] += 1
     if p.get("allowed_updates") is not None:
@@ -249,8 +298,10 @@ async def keeper(app) -> None:
     """Keeps the Telegram connection warm and (only while the tablet is polling) makes sure the webhook points here."""
     while True:
         try:
-            await tg_call("getMe", {}, 8.0)
-            if PUBLIC and time.time() - S.last_poll < 150:
+            t = time.monotonic()
+            await asyncio.gather(*[tg_call("getMe", {}, 8.0) for _ in range(WARM)])     # WARM parallel calls = WARM ready connections
+            S.rtt_ms.append((time.monotonic() - t) * 1000)
+            if MODE == "hook" and PUBLIC and time.time() - S.last_poll < 150:
                 _, d = await tg_call("getWebhookInfo", {}, 8.0)
                 info = d.get("result") or {}
                 S.stats["hook_error"] = info.get("last_error_message", "")
@@ -265,7 +316,60 @@ async def keeper(app) -> None:
                     log.info("setWebhook -> %s %s", st, r.get("description", ""))
         except Exception as e:
             log.warning("keeper: %s", e)
-        await asyncio.sleep(20)
+        try:
+            await asyncio.wait_for(S.kick.wait(), 15)
+        except asyncio.TimeoutError:
+            pass
+        S.kick.clear()
+
+
+async def poller() -> None:
+    """RELAY_MODE=poll: the relay long-polls Telegram itself (only while the tablet polls the relay), so updates reach it over an
+    outbound connection that is already open - no webhook, no Render web proxy in between."""
+    offset, clear = None, False
+    while True:
+        if time.time() - S.last_poll > 150:          # nobody is fetching from us: leave Telegram alone (the tablet may poll it directly)
+            clear = False
+            await asyncio.sleep(2)
+            continue
+        try:
+            if not clear:
+                st, d = await tg_call("deleteWebhook", {"drop_pending_updates": False}, 10.0)
+                clear = bool(st == 200 and d.get("ok"))
+                if not clear:
+                    await asyncio.sleep(2)
+                    continue
+            payload = {"timeout": 25}
+            if offset is not None:
+                payload["offset"] = offset
+            if S.allowed is not None:
+                payload["allowed_updates"] = S.allowed
+            st, d = await tg_call("getUpdates", payload, 40.0)
+            if st == 409:                            # someone else polls this token (tablet fell back?) or a webhook came back
+                S.stats["hook_error"] = "409 conflict while polling"
+                clear = False
+                await asyncio.sleep(20)
+                continue
+            if st != 200 or not d.get("ok"):
+                await asyncio.sleep(1)
+                continue
+            t_in = time.monotonic()
+            for u in d.get("result") or []:
+                offset = u["update_id"] + 1
+                S.stats["hooks"] += 1
+                asyncio.ensure_future(process(u, t_in))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.info("poller: %s", e)
+            await asyncio.sleep(1)
+
+
+async def lag_monitor() -> None:
+    while True:
+        t = time.monotonic()
+        await asyncio.sleep(0.25)
+        S.lag_ms.append(max(0.0, (time.monotonic() - t - 0.25) * 1000))
 
 
 async def on_health(request):
@@ -274,12 +378,19 @@ async def on_health(request):
 
 async def _start(app):
     S.cond = asyncio.Condition()
-    S.session = ClientSession(connector=TCPConnector(limit=30, keepalive_timeout=120, ttl_dns_cache=300))
+    S.kick = asyncio.Event()
+    S.session = ClientSession(connector=TCPConnector(limit=40, keepalive_timeout=120, ttl_dns_cache=300))
     app["keeper"] = asyncio.ensure_future(keeper(app))
+    app["lag"] = asyncio.ensure_future(lag_monitor())
+    if MODE == "poll":
+        app["poller"] = asyncio.ensure_future(poller())
+    log.info("relay started: mode=%s warm=%d uvloop=%s orjson=%s", MODE, WARM, "uvloop" in sys.modules, "orjson" in sys.modules)
 
 
 async def _stop(app):
-    app["keeper"].cancel()
+    for k in ("keeper", "lag", "poller"):
+        if k in app:
+            app[k].cancel()
     await S.session.close()
 
 
