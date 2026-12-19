@@ -69,6 +69,8 @@ class State:
         self.recent = {}
         self.stats = {"hooks": 0, "dm_sent": 0, "dm_other": 0, "polls": 0, "last_dm_ms": 0.0, "hook_error": ""}
         self.session = None
+        self.results = collections.Counter()          # why each join request did / did not get a relay DM
+        self.events = collections.deque(maxlen=15)    # last join requests: [group, result, ms, seconds ago]
         self.kick = None                              # set when the tablet starts polling: the keeper acts at once
         self.dm_ms = collections.deque(maxlen=100)    # arrival -> DM answered, relay's own clock
         self.rtt_ms = collections.deque(maxlen=60)    # relay -> Telegram round trip on a warm connection
@@ -183,6 +185,8 @@ async def process(update: dict, t0: float = None) -> None:
             t0 = t0 or time.monotonic()
             result = await maybe_dm(req)
             req["relay_dm"] = result
+            S.results[result] += 1
+            S.events.append((str((req.get("chat") or {}).get("id")), result, round((time.monotonic() - t0) * 1000), time.time()))
             req["relay_dm_at"] = time.time()          # when the DM call finished: the tablet reports THIS, not when it fetched the update
             if result == "sent":
                 S.stats["dm_sent"] += 1
@@ -237,7 +241,8 @@ async def on_method(request: web.Request) -> web.Response:
         S.cfg_at = time.time()
         return web.json_response({"ok": True, "result": {"groups": len(S.cfg["allow"])}})
     if method == "relayStatus":
-        return web.json_response({"ok": True, "result": {**S.stats, **_timing(), "mode": MODE, "queued": len(S.queue), "cfg_groups": len(S.cfg["allow"]),
+        return web.json_response({"ok": True, "result": {**S.stats, **_timing(), "mode": MODE, "results": dict(S.results),
+                                                          "recent": [[c, r, ms, round(time.time() - at)] for c, r, ms, at in S.events], "queued": len(S.queue), "cfg_groups": len(S.cfg["allow"]),
                                                           "cfg_age": round(time.time() - S.cfg_at, 1) if S.cfg_at else None,
                                                           "poll_age": round(time.time() - S.last_poll, 1) if S.last_poll else None}})
     return web.json_response({"ok": False, "error_code": 404, "description": "Not Found"}, status=404)
