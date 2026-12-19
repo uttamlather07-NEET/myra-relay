@@ -150,6 +150,7 @@ async def process(update: dict) -> None:
             t0 = time.monotonic()
             result = await maybe_dm(req)
             req["relay_dm"] = result
+            req["relay_dm_at"] = time.time()          # when the DM call finished: the tablet reports THIS, not when it fetched the update
             if result == "sent":
                 S.stats["dm_sent"] += 1
                 S.stats["last_dm_ms"] = round((time.monotonic() - t0) * 1000, 1)
